@@ -31,6 +31,8 @@ import {
   caminoConfig,
   guardarConfig,
   leerConfigArchivo,
+  leerLiberacionModelo,
+  leerTextoEnVivo,
   migrarConfigSiHaceFalta,
   parsearArgsConfig,
   timeoutEfectivo,
@@ -52,10 +54,13 @@ import { EqualizerView, nivelRms } from "./equalizer.ts";
 import {
   MODELOS_LOCALES,
   MOTORES_LOCALES,
-  MotorLocal,
   asegurarModelo,
   bindingDisponible,
+  type ModeloLocal,
 } from "./local.ts";
+import { MotorLocalWorker } from "./local-worker-cliente.ts";
+import { SesionEnVivo } from "./en-vivo.ts";
+import { envolverTexto } from "./lineas.ts";
 import { DictadoError, extractoHttp, mensajeDeError } from "./errors.ts";
 import { SYSTEM, construirPrompt, normalizarGlosario } from "./prompt.ts";
 import { decidirRespuesta, esSinVoz } from "./transcript.ts";
@@ -97,6 +102,10 @@ interface Config {
   guardarAudios?: unknown;
   /** Largo máximo de una grabación en ms (default 60 s, tope 30 min). */
   maxGrabacionMs?: unknown;
+  /** Minutos sin dictar antes de liberar el modelo local (default 120; 0 = nunca). */
+  liberarModeloMin?: unknown;
+  /** Mostrar parciales en vivo mientras hablás (default true; sólo motor local). */
+  textoEnVivo?: unknown;
 }
 
 /**
@@ -123,11 +132,16 @@ let ocupado = false;
 
 /** Local encendido una vez por proceso: si el binding no está, no se ofrece. */
 const localOk = bindingDisponible();
-/** Modelo local vivo (uno por vez) y su temporizador de liberación. */
-let motorLocal: { alias: string; motor: MotorLocal } | null = null;
+/**
+ * Modelo local vivo (uno por vez). La decodificación corre en un worker thread
+ * (`MotorLocalWorker`) para no congelar el overlay; si el worker falla, el cliente
+ * degrada solo al motor en el hilo principal.
+ */
+let motorLocal: { alias: string; motor: MotorLocalWorker } | null = null;
+/** Preparación en curso (descarga + carga): la comparten el warm-up y el final. */
+let preparacionLocal: { alias: string; promesa: Promise<{ motor: MotorLocalWorker; directorio: string }> } | null =
+  null;
 let timerLiberar: ReturnType<typeof setTimeout> | null = null;
-/** Sin uso por 30 minutos, el modelo se libera: ~930 MB no pueden quedarse de adorno. */
-const LIBERAR_TRAS_MS = 30 * 60 * 1000;
 /** Aviso de config que se muestra una sola vez, al primer uso. */
 let avisoPendiente: string | undefined;
 
@@ -145,18 +159,87 @@ function motorPreferido(): string | undefined {
   return localOk ? "whisper-base" : undefined;
 }
 
-function liberarMotorLocal(): void {
-  motorLocal?.motor.liberar();
-  motorLocal = null;
+function cancelarLiberacion(): void {
   if (timerLiberar) clearTimeout(timerLiberar);
   timerLiberar = null;
 }
 
-function programarLiberacion(): void {
-  if (timerLiberar) clearTimeout(timerLiberar);
-  timerLiberar = setTimeout(liberarMotorLocal, LIBERAR_TRAS_MS);
+/** Suelta el modelo (la memoria nativa) pero deja el worker vivo para recargar rápido. */
+function liberarMotorLocal(): void {
+  cancelarLiberacion();
+  // Se suelta el modelo, no el cliente: el worker sigue vivo (ocioso) para volver a
+  // cargar sin crear otro hilo ni perder la referencia que después se termina.
+  preparacionLocal = null;
+  const actual = motorLocal;
+  if (actual) void Promise.resolve(actual.motor.liberar()).catch(() => {});
+}
+
+/** Corte definitivo: mata el worker y suelta el respaldo (cierre de sesión o cambio de motor). */
+function terminarMotorLocal(): void {
+  cancelarLiberacion();
+  const actual = motorLocal;
+  motorLocal = null;
+  preparacionLocal = null;
+  actual?.motor.terminar();
+}
+
+function programarLiberacion(ms: number): void {
+  cancelarLiberacion();
+  // 0 = dejarlo caliente siempre: quién sabe cuándo vuelve a dictar.
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  timerLiberar = setTimeout(() => {
+    timerLiberar = null;
+    liberarMotorLocal();
+  }, ms);
   // No mantener vivo el proceso de pi solo por este temporizador.
   timerLiberar.unref?.();
+}
+
+/**
+ * Deja el modelo listo (directorio descargado + reconocedor cargado en el worker) y
+ * devuelve el motor. Es idempotente y compartible: el warm-up al empezar a grabar, los
+ * parciales y el final esperan la misma promesa en vez de cargar el modelo tres veces.
+ */
+function prepararLocal(
+  modelo: ModeloLocal,
+  idioma: string,
+  avisar?: (mensaje: string) => void,
+): Promise<{ motor: MotorLocalWorker; directorio: string }> {
+  cancelarLiberacion();
+  if (motorLocal && motorLocal.alias !== modelo.alias) terminarMotorLocal();
+  if (preparacionLocal && preparacionLocal.alias === modelo.alias) return preparacionLocal.promesa;
+
+  let promesa!: Promise<{ motor: MotorLocalWorker; directorio: string }>;
+  promesa = (async () => {
+    let directorio: string;
+    try {
+      directorio = await asegurarModelo(modelo, { alProgresar: (p) => avisar?.(p.mensaje) });
+    } catch (e) {
+      const mensaje = (e as { message?: string })?.message ?? "no pude bajar el modelo";
+      throw new DictadoError("modelo-local", mensaje, mensaje);
+    }
+    // Si mientras se descargaba cambió el motor o se cerró la sesión, esta preparación
+    // quedó vieja: no puede pisar el motor nuevo ni cargar un modelo que ya no se usa.
+    if (preparacionLocal?.promesa !== promesa) {
+      throw new DictadoError("cancelado", "la preparación local fue reemplazada");
+    }
+    if (!motorLocal || motorLocal.alias !== modelo.alias) {
+      motorLocal = {
+        alias: modelo.alias,
+        motor: new MotorLocalWorker(modelo, directorio, { idioma }),
+      };
+    }
+    await motorLocal.motor.cargar();
+    return { motor: motorLocal.motor, directorio };
+  })();
+
+  preparacionLocal = { alias: modelo.alias, promesa };
+  // Si nadie llega a esperar (el usuario cancela antes de cortar), el rechazo no puede
+  // quedar sin dueño y tumbar el proceso; el próximo intento vuelve a probar.
+  promesa.catch(() => {
+    if (preparacionLocal?.promesa === promesa) preparacionLocal = null;
+  });
+  return promesa;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -198,7 +281,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_shutdown", () => {
-    liberarMotorLocal();
+    terminarMotorLocal();
     micActivo?.stop();
     micActivo = null;
     abortActivo?.abort();
@@ -218,6 +301,8 @@ async function menuConfiguracion(ctx: CommandContext): Promise<void> {
     ...localesDisponibles(),
   ]);
   const dataset = cfg.guardarAudios === true ? "activado" : "apagado";
+  const enVivo = leerTextoEnVivo(cfg.textoEnVivo).activo ? "sí" : "no";
+  const liberarMin = leerLiberacionModelo(cfg.liberarModeloMin).minutos;
 
   const opcion = await ctx.ui.select("Voxifer — configuración", [
     `Elegir modelo (actual: ${motor.alias})`,
@@ -226,6 +311,8 @@ async function menuConfiguracion(ctx: CommandContext): Promise<void> {
     `Idioma (actual: ${cfg.idioma ?? IDIOMA_DEFAULT})`,
     `Guardar audios para dataset (actual: ${dataset})`,
     `Largo máximo de grabación (actual: ${Math.round(leerMaxGrabacion(cfg) / 1000)} s)`,
+    `Texto en vivo (actual: ${enVivo})`,
+    `Liberar modelo local (actual: ${liberarMin === 0 ? "nunca" : `${liberarMin} min`})`,
   ]);
   if (!opcion) return;
   if (aviso) ctx.ui.notify(`pi-voxifer: ${aviso}`, "warning");
@@ -283,6 +370,35 @@ async function menuConfiguracion(ctx: CommandContext): Promise<void> {
     const r = guardarConfig({ guardarAudios: activar });
     ctx.ui.notify(
       r.ok ? `dataset ${activar ? "activado" : "apagado"}` : `pi-voxifer: ${r.aviso}`,
+      r.ok ? "info" : "error",
+    );
+    return;
+  }
+
+  if (opcion.startsWith("Texto en vivo")) {
+    const activar = !leerTextoEnVivo(cfg.textoEnVivo).activo;
+    const r = guardarConfig({ textoEnVivo: activar });
+    ctx.ui.notify(
+      r.ok ? `texto en vivo ${activar ? "activado" : "apagado"}` : `pi-voxifer: ${r.aviso}`,
+      r.ok ? "info" : "error",
+    );
+    return;
+  }
+
+  if (opcion.startsWith("Liberar modelo")) {
+    const actual = leerLiberacionModelo(cfg.liberarModeloMin).minutos;
+    const elegido = await ctx.ui.select(`Liberar el modelo local tras (actual: ${actual === 0 ? "nunca" : `${actual} min`}):`, [
+      "30 min",
+      "60 min",
+      "120 min",
+      "240 min",
+      "0 (nunca)",
+    ]);
+    if (!elegido) return;
+    const minutos = Number.parseInt(elegido, 10);
+    const r = guardarConfig({ liberarModeloMin: Number.isFinite(minutos) ? minutos : 120 });
+    ctx.ui.notify(
+      r.ok ? `liberarModeloMin = ${Number.isFinite(minutos) ? minutos : 120}` : `pi-voxifer: ${r.aviso}`,
       r.ok ? "info" : "error",
     );
   }
@@ -439,7 +555,17 @@ async function ejecutar(ctx: CommandContext): Promise<void> {
       ...localesDisponibles(),
     ]);
     const { idioma, aviso: avisoIdioma } = normalizarIdioma(cfg.idioma);
-    for (const aviso of [...avisos, ...extra.avisos, ...glosario.avisos, avisoMotor, avisoIdioma].filter(Boolean)) {
+    const liberacion = leerLiberacionModelo(cfg.liberarModeloMin);
+    const enVivo = leerTextoEnVivo(cfg.textoEnVivo);
+    for (const aviso of [
+      ...avisos,
+      ...extra.avisos,
+      ...glosario.avisos,
+      avisoMotor,
+      avisoIdioma,
+      liberacion.aviso,
+      enVivo.aviso,
+    ].filter(Boolean)) {
       ctx.ui.notify(`pi-voxifer: ${aviso}`, "warning");
     }
 
@@ -495,6 +621,21 @@ async function ventanaDictado(
   // ni hacerte hablar para nada.
   const credencial = resolverCredencial(motor, cfg);
   const { cfg: vadConfig } = leerConfigVad(cfg.vad);
+  const liberacionMs = leerLiberacionModelo(cfg.liberarModeloMin).minutos * 60_000;
+  const vivoCfg = leerTextoEnVivo(cfg.textoEnVivo);
+
+  // Warm-up en paralelo con la grabación: la carga del modelo (~2 s) deja de pagarse
+  // después de soltar. El binding ya se chequeó al arrancar pi; el modelo no, para no
+  // cargar ~930 MB en una sesión que quizá nunca dicte. Un error acá se ignora: al
+  // cortar, transcribirLocal espera la misma promesa y lo reporta con el camino normal.
+  if (motor.formato === "local") {
+    const modelo = MODELOS_LOCALES.find((m) => m.archivo === motor.modelo);
+    if (modelo) {
+      prepararLocal(modelo, idioma, (mensaje) => ctx.ui.notify(`pi-voxifer: ${mensaje}`, "info")).catch(
+        () => {},
+      );
+    }
+  }
 
   return ctx.ui.custom<Resultado>(
     async (tui, theme, keybindings, done) => {
@@ -512,10 +653,14 @@ async function ventanaDictado(
       let pico = 0;
       let cerrado = false;
       let timer: ReturnType<typeof setInterval> | null = null;
+      let parcial = "";
+      let enVivo: SesionEnVivo | null = null;
 
       const limpiar = () => {
         if (timer) clearInterval(timer);
         timer = null;
+        enVivo?.detener();
+        enVivo = null;
         mic?.stop();
         if (micActivo === mic) micActivo = null;
         mic = null;
@@ -565,6 +710,12 @@ async function ventanaDictado(
         if (micActivo === mic) micActivo = null;
         mic = null;
         fase = "transcribiendo";
+        // Los parciales se apagan antes del final: el texto definitivo reemplaza todo y
+        // un parcial que llegue tarde no debe pisar el overlay ni el resultado.
+        enVivo?.detener();
+        enVivo = null;
+        parcial = "";
+        tui.requestRender?.();
 
         transcribir(limpio, {
           avisar: (mensaje) => ctx.ui.notify(`pi-voxifer: ${mensaje}`, "info"),
@@ -575,6 +726,7 @@ async function ventanaDictado(
           sessionId: ctx.sessionManager.getSessionId(),
           timeoutMs: timeoutEfectivo((cfg as Config).timeoutMs),
           abort,
+          liberarTrasMs: liberacionMs,
         })
           .then((texto) => {
             if (audioGuardado) {
@@ -613,9 +765,36 @@ async function ventanaDictado(
       micActivo = mic;
       abortActivo = abort;
 
+      // Texto en vivo: sólo con motor local (los remotos cobran y tardan por request, y
+      // no hacen streaming). Se crea después del micrófono y en paralelo con el warm-up:
+      // el primer parcial espera a que el modelo esté listo.
+      if (vivoCfg.activo && motor.formato === "local") {
+        const modelo = MODELOS_LOCALES.find((m) => m.archivo === motor.modelo);
+        if (modelo) {
+          enVivo = new SesionEnVivo({
+            decodificar: async (muestras) => {
+              const { motor: motorListo } = await prepararLocal(modelo, idioma);
+              return motorListo.transcribirMuestras(muestras);
+            },
+            alParcial: (texto) => {
+              parcial = texto;
+              tui.requestRender?.();
+            },
+            alFallar: () => {
+              // Los parciales se apagan solos; el final usa el mismo motor y reporta el
+              // error real si lo hay, así no se avisa dos veces.
+              parcial = "";
+              tui.requestRender?.();
+            },
+          });
+          enVivo.iniciar();
+        }
+      }
+
       mic.on("data", (chunk: Buffer) => {
         if (fase === "transcribiendo") return;
         audio.push(chunk);
+        enVivo?.agregar(chunk);
         onda.setProps({ level: nivelRms(chunk), status: "recording", enabled: true });
         scores.push(mic?.vadScore ?? 0);
         for (let i = 0; i + 1 < chunk.length; i += 2) {
@@ -648,18 +827,25 @@ async function ventanaDictado(
           const seg = ((Date.now() - inicio) / 1000).toFixed(1);
           if (fase === "grabando") {
             const sordo = Date.now() - inicio > 1_200 && decidirVoz(scores, vadConfig).chunksSobreUmbral === 0;
-            return [
+            const lineas: string[] = [
               marco(width),
               linea(theme.fg("error", "● grabando") + theme.fg("muted", `  ${seg} s`), width),
               ...onda.render(width),
+            ];
+            // Parcial en vivo: las últimas 3 líneas, que son las que se están reescribiendo.
+            for (const l of envolverTexto(parcial, Math.max(8, width - 1), 3)) {
+              lineas.push(linea(l, width));
+            }
+            lineas.push(
               linea(
                 sordo
                   ? theme.fg("warning", "todavía no te escuché")
                   : theme.fg("dim", "Enter corta · Esc cancela"),
                 width,
               ),
-              marco(width),
-            ];
+            );
+            lineas.push(marco(width));
+            return lineas;
           }
           const tarda = Date.now() - inicio > LENTO_MS;
           return [
@@ -741,8 +927,8 @@ export function resolverCredencial(motor: Motor, cfg: Config): CredencialResuelt
 }
 
 /**
- * Camino `local`: descarga el modelo la primera vez, lo carga si no está cargado y
- * transcribe en el proceso. Después programa la liberación por inactividad.
+ * Camino `local`: espera la preparación (que ya arrancó el warm-up al empezar a grabar
+ * y suele estar lista), transcribe en el worker y programa la liberación por inactividad.
  */
 async function transcribirLocal(pcm: Buffer, opts: OpcionesTranscripcion): Promise<string> {
   const modelo = MODELOS_LOCALES.find((m) => m.archivo === opts.motor.modelo);
@@ -750,27 +936,12 @@ async function transcribirLocal(pcm: Buffer, opts: OpcionesTranscripcion): Promi
     throw new DictadoError("modelo-local", "modelo local desconocido", `motor: ${opts.motor.alias}`);
   }
 
-  let directorio: string;
   try {
-    directorio = await asegurarModelo(modelo, {
-      alProgresar: (p) => opts.avisar?.(p.mensaje),
-    });
-  } catch (e) {
-    const mensaje = (e as { message?: string })?.message ?? "no pude bajar el modelo";
-    throw new DictadoError("modelo-local", mensaje, mensaje);
-  }
-
-  if (!motorLocal || motorLocal.alias !== modelo.alias) {
-    liberarMotorLocal();
-    motorLocal = { alias: modelo.alias, motor: new MotorLocal(modelo, directorio, { idioma: opts.idioma }) };
-  }
-
-  try {
-    motorLocal.motor.cargar();
-    const texto = motorLocal.motor.transcribir(pcm);
+    const { motor } = await prepararLocal(modelo, opts.idioma, opts.avisar);
+    const texto = await motor.transcribir(pcm);
     if (!texto) throw new DictadoError("transcripcion-vacia", "la transcripción vino vacía");
     if (esSinVoz(texto)) throw new DictadoError("sin-voz", "el modelo no encontró voz");
-    programarLiberacion();
+    programarLiberacion(opts.liberarTrasMs ?? 120 * 60_000);
     return texto;
   } catch (e) {
     if (e instanceof DictadoError) throw e;
@@ -854,6 +1025,8 @@ interface OpcionesTranscripcion {
   /** Timeout efectivo del request, ya validado (`timeoutEfectivo`). */
   timeoutMs: number;
   abort: AbortController;
+  /** Minutos sin uso antes de liberar el modelo local, en ms (0 = nunca). */
+  liberarTrasMs?: number;
 }
 
 async function transcribirLlmAudio(pcm: Buffer, opts: OpcionesTranscripcion): Promise<string> {

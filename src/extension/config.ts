@@ -159,3 +159,49 @@ export function parsearArgsConfig(args: string): ArgsConfig {
     error: "uso: /voxifer-settings [motor <alias> | idioma <es|pt|auto> | glosario a, b] (sin argumentos: selector)",
   };
 }
+
+/** El modelo local se libera tras este tiempo sin dictar. 0 = dejarlo caliente siempre. */
+export const LIBERACION_MIN_DEFAULT = 120;
+export const LIBERACION_MIN_TOPE = 1440;
+
+export interface LiberacionModelo {
+  /** Minutos sin uso antes de soltar el modelo; 0 significa nunca. */
+  minutos: number;
+  aviso?: string;
+}
+
+/**
+ * Lee `liberarModeloMin` de la config. Se subió el default de 30 min a 2 h porque la
+ * carga del modelo (~2 s y ~930 MB de RSS) se paga en el primer dictado posterior; con
+ * 30 min, una pausa para leer y volver a dictar la pagaba entera.
+ */
+export function leerLiberacionModelo(crudo: unknown): LiberacionModelo {
+  if (crudo === undefined || crudo === null) return { minutos: LIBERACION_MIN_DEFAULT };
+  if (typeof crudo !== "number" || !Number.isFinite(crudo) || crudo < 0) {
+    return {
+      minutos: LIBERACION_MIN_DEFAULT,
+      aviso: `liberarModeloMin inválido (${JSON.stringify(crudo)}); uso ${LIBERACION_MIN_DEFAULT} min`,
+    };
+  }
+  const minutos = Math.min(LIBERACION_MIN_TOPE, Math.round(crudo));
+  return { minutos };
+}
+
+/** El texto en vivo (parciales) se puede apagar desde la config si el modelo es lento. */
+export const TEXTO_EN_VIVO_DEFAULT = true;
+
+export interface TextoEnVivo {
+  activo: boolean;
+  aviso?: string;
+}
+
+export function leerTextoEnVivo(crudo: unknown): TextoEnVivo {
+  if (crudo === undefined || crudo === null) return { activo: TEXTO_EN_VIVO_DEFAULT };
+  if (typeof crudo !== "boolean") {
+    return {
+      activo: TEXTO_EN_VIVO_DEFAULT,
+      aviso: `textoEnVivo inválido (${JSON.stringify(crudo)}); uso ${TEXTO_EN_VIVO_DEFAULT}`,
+    };
+  }
+  return { activo: crudo };
+}

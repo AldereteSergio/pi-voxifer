@@ -14,8 +14,10 @@ Micrófono → decibri (PCM 16 kHz + VAD) → motor → transcripción → ctx.u
 Hay dos clases de motor y se eligen en `/voxifer-settings`:
 
 - **Local, adentro de pi.** Corre con `sherpa-onnx-node`, sin servidor, sin Python y sin que el audio
-  salga de tu máquina. El modelo se descarga la primera vez y se carga en el primer dictado; a los 30
-  minutos sin usar se libera.
+  salga de tu máquina. El modelo se descarga la primera vez y se carga al **empezar a grabar** (en un
+  worker thread, en paralelo con la grabación), así al soltar ya está listo y el overlay no se congela.
+  Mientras hablás se muestra texto en vivo por LocalAgreement-2; el texto final lo reemplaza todo. A los
+  120 minutos sin usar el modelo se libera (`liberarModeloMin`, 0 = nunca).
 - **Remoto, compatible con OpenAI.** Cualquier endpoint que hable `/audio/transcriptions` o
   `/chat/completions` con audio sirve: se describe con `formato`, `baseUrl`, `modelo` y de dónde sale
   la key. Sumar un proveedor es editar la config, no el código.
@@ -57,7 +59,8 @@ f9                    dicta sin escribir el comando (ctrl+alt+z también)
 ```
 
 Con `f9` aparece una ventana en el área del editor: una línea de estado, la onda que se mueve con tu
-voz y una ayuda. Al cortar, el texto se pega en el editor y nada más.
+voz, el parcial en vivo (con motor local) y una ayuda. Al cortar, el texto definitivo se pega en el
+editor y nada más. El parcial se puede apagar con `"textoEnVivo": false`.
 
 ## Configuración
 
@@ -70,6 +73,8 @@ Vive en `~/.pi/agent/extensions/pi-voxifer/config.json` y se toca desde `/voxife
   "apiKeys": { "PI_DICTADO_API_KEY": "sk-…" },
   "maxGrabacionMs": 60000,
   "guardarAudios": false,
+  "liberarModeloMin": 120,
+  "textoEnVivo": true,
   "motores": [
     {
       "alias": "deepinfra-qwen",

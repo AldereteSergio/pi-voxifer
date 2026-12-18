@@ -183,10 +183,13 @@ recibir 652 MB de sorpresa en el primer dictado. `parakeet` es la elección expl
 serio — **10% de WER y 0,65 s**, a cambio de 652 MB.
 
 Los modelos se sirven desde los releases de `sherpa-onnx` y quedan en `~/.pi/models/<alias>/`. Después
-de la primera descarga, la carga es de ~0,7-2,4 s según el modelo, y **a los 30 minutos sin dictar el
-modelo se libera**. Ojo con lo que eso significa: deja de estar cargado y de consumir CPU, pero **la RAM
-puede no volver al sistema** hasta que el proceso la recicle. Si dictás después de ese lapso, el modelo
-se vuelve a cargar y ese dictado tarda un poco más.
+de la primera descarga, la carga es de ~0,7-2,4 s según el modelo; se hace al **empezar a grabar** (en
+un worker thread, en paralelo con el micrófono) para que al cortar ya esté lista. La decodificación
+también corre en ese worker, así el overlay no se congela, y con motor local se muestra texto en vivo
+mientras hablás (`"textoEnVivo": false` lo apaga). **A los 120 minutos sin dictar el modelo se libera**
+(`"liberarModeloMin": 0` lo deja caliente siempre). Ojo con lo que eso significa: deja de estar cargado
+y de consumir CPU, pero **la RAM puede no volver al sistema** hasta que el proceso la recicle. Si dictás
+después de ese lapso, el modelo se vuelve a cargar y ese dictado tarda un poco más.
 
 Los motores locales no se configuran: vienen con la extensión. Si el binding nativo no tiene binario
 para tu plataforma, el motor local simplemente no aparece, se avisa qué plataforma falta y el dictado

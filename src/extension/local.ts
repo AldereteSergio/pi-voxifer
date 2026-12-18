@@ -17,13 +17,13 @@
  *    se puede ofrecer; pesa poco y no reserva el modelo;
  *  - el **modelo** se carga en el primer dictado local y se libera a los 30 min sin uso.
  *
- * La decodificación corre en el hilo principal: el overlay se congela ~0,55 s por cada 12 s
- * de audio y escala con el largo. Se midió y hoy se acepta; si algún día molesta, la salida
- * es un worker thread, no "optimizar" el loop.
+ * La decodificación corre en un worker thread (`local-worker.ts`, envuelto por
+ * `local-worker-cliente.ts`): en el hilo principal el overlay se congelaba ~0,55 s por cada
+ * 12 s de audio y escalaba con el largo. `MotorLocal` queda como el camino en proceso y
+ * como respaldo si el worker no se puede usar: el dictado nunca se rompe por el worker.
  */
 
 import { execFile } from "node:child_process";
-import { createRequire } from "node:module";
 import { createWriteStream, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +32,12 @@ import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 
 import type { Motor } from "./motores.ts";
+import {
+  cargarModuloSherpa,
+  crearReconocedor,
+  decodificarMuestras,
+  pcmAfloat32,
+} from "./sherpa.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -101,7 +107,7 @@ export function dirDelModelo(modelo: ModeloLocal, base: string = dirModelos()): 
 }
 
 /** ¿Está el binding nativo en esta plataforma? Falso = el motor local no se ofrece. */
-export function bindingDisponible(cargar: () => unknown = () => cargarModulo()): boolean {
+export function bindingDisponible(cargar: () => unknown = () => cargarModuloSherpa()): boolean {
   try {
     cargar();
     return true;
@@ -235,7 +241,7 @@ export class MotorLocal {
 
   cargar(): void {
     if (this.recognizer) return;
-    const sherpa = cargarModulo();
+    const sherpa = cargarModuloSherpa();
     this.recognizer = crearReconocedor(sherpa, this.modelo, this.directorio, this.idioma);
     this.ultimoUso = Date.now();
   }
@@ -243,73 +249,10 @@ export class MotorLocal {
   transcribir(pcm: Buffer): string {
     if (!this.recognizer) throw new Error("el modelo local no está cargado");
     this.ultimoUso = Date.now();
-    const muestras = new Float32Array(pcm.length / 2);
-    for (let i = 0; i < muestras.length; i++) muestras[i] = pcm.readInt16LE(i * 2) / 32768;
-
-    const flujo = this.recognizer.createStream();
-    flujo.acceptWaveform({ samples: muestras, sampleRate: 16_000 });
-    this.recognizer.decode(flujo);
-    return String(this.recognizer.getResult(flujo).text ?? "").trim();
+    return decodificarMuestras(this.recognizer, pcmAfloat32(pcm));
   }
 
   liberar(): void {
     this.recognizer = null;
   }
-}
-
-/** Carga `sherpa-onnx-node` sin romper el arranque si no está. */
-function cargarModulo(): any {
-  // Carga tolerante (no perezosa): si el binding no existe para esta plataforma, el motor
-  // local no se ofrece y el resto de la extensión sigue viva. El que es perezoso es el
-  // modelo, no el módulo.
-  // `createRequire` porque esto se carga como ESM; `typeof require` cubre el caso de que
-  // algún día el archivo se evalúe como CJS.
-  const requerir =
-    typeof require === "function" ? require : createRequire(import.meta.url);
-  return requerir("sherpa-onnx-node");
-}
-
-function crearReconocedor(sherpa: any, modelo: ModeloLocal, dir: string, idioma: string): any {
-  const base = { featConfig: { sampleRate: 16_000, featureDim: 80 } };
-
-  if (modelo.tipo === "parakeet") {
-    return new sherpa.OfflineRecognizer({
-      ...base,
-      modelConfig: {
-        transducer: {
-          encoder: join(dir, "encoder.int8.onnx"),
-          decoder: join(dir, "decoder.int8.onnx"),
-          joiner: join(dir, "joiner.int8.onnx"),
-        },
-        tokens: join(dir, "tokens.txt"),
-        modelType: "nemo_transducer",
-        numThreads: 4,
-        provider: "cpu",
-        debug: 0,
-      },
-    });
-  }
-
-  const archivos = readdirSync(dir);
-  const encoder = archivos.find((n) => /encoder\.int8\.onnx$/.test(n)) ?? archivos.find((n) => /encoder.*\.onnx$/.test(n));
-  const decoder = archivos.find((n) => /decoder\.int8\.onnx$/.test(n)) ?? archivos.find((n) => /decoder.*\.onnx$/.test(n));
-  const tokens = archivos.find((n) => /tokens\.txt$/.test(n));
-  if (!encoder || !decoder || !tokens) throw new Error(`modelo whisper incompleto en ${dir}`);
-  // El binding de Node es config-based (no hay `fromWhisper`): el modelo se declara
-  // dentro de `modelConfig.whisper`.
-  return new sherpa.OfflineRecognizer({
-    ...base,
-    modelConfig: {
-      whisper: {
-        encoder: join(dir, encoder),
-        decoder: join(dir, decoder),
-        language: idioma,
-        task: "transcribe",
-      },
-      tokens: join(dir, tokens),
-      numThreads: 4,
-      provider: "cpu",
-      debug: 0,
-    },
-  });
 }
